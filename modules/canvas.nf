@@ -274,7 +274,7 @@ process CANVAS {
     test -s sample.ploidy.vcf
 
     mkdir -p canvas_output
-    /bin/bash "\$CANVAS" Somatic-WGS \\
+    /bin/bash "\$CANVAS" Germline-WGS \\
         -b "\$PWD/sample.bam" \\
         -n '${sample_id}' \\
         -r "\$PWD/kmer.fa" \\
