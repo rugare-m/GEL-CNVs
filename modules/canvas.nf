@@ -151,23 +151,74 @@ process CANVAS {
     samtools faidx kmer.fa
     diff <(cut -f1,2 genome/genome.fa.fai) <(cut -f1,2 kmer.fa.fai)
 
-    # Verify all BAM @SQ entries exist with the same length in the FASTA.
-    samtools view -H sample.bam | awk 'BEGIN {FS=OFS="\\t"}
-        /^@SQ\\t/ {
-            sn=""; ln="";
-            for(i=2;i<=NF;i++) {
-                if(\$i ~ /^SN:/) sn=substr(\$i,4);
-                if(\$i ~ /^LN:/) ln=substr(\$i,4);
+    # Validate primary chromosomes and all shared contig lengths.
+    # Extra BAM contigs are allowed only when they contain no mapped or
+    # assigned unmapped records. Do not change the BAM or its header.
+    samtools idxstats sample.bam > bam.idxstats.tsv
+    test -s bam.idxstats.tsv
+
+    awk '
+        BEGIN {
+            for (i=1; i<=22; i++) primary["chr" i]=1
+            primary["chrX"]=1
+            primary["chrY"]=1
+        }
+
+        NR==FNR {
+            len[\$1]=\$2
+            next
+        }
+
+        NF!=4 {
+            print "ERROR: Invalid BAM idxstats record:", \$0 > "/dev/stderr"
+            bad=1
+            next
+        }
+
+        # The "*" row counts unmapped records without a reference contig.
+        \$1=="*" {next}
+
+        {seen[\$1]=1}
+
+        # Every shared contig must have the same length.
+        (\$1 in len) {
+            if (len[\$1]!=\$2) {
+                print "ERROR: Contig length mismatch:", \$1, "BAM:", \$2, "FASTA:", len[\$1] > "/dev/stderr"
+                bad=1
             }
-            if(sn!="" && ln!="") print sn,ln;
+            next
         }
-    ' > bam.contigs.tsv
-    test -s bam.contigs.tsv
-    awk 'NR==FNR {len[\$1]=\$2; next}
-        !(\$1 in len) || len[\$1]!=\$2 {
-            print "BAM/reference mismatch: " \$0 > "/dev/stderr"; bad=1
+
+        # Never ignore a missing primary chromosome.
+        (\$1 in primary) {
+            print "ERROR: Missing primary chromosome in FASTA:", \$1 > "/dev/stderr"
+            bad=1
+            next
         }
-        END {exit (bad ? 1 : 0)}' genome/genome.fa.fai bam.contigs.tsv
+
+        # Only completely empty additional contigs are tolerated.
+        \$3==0 && \$4==0 {
+            empty_contigs++
+            next
+        }
+
+        {
+            print "ERROR: Unsupported contig:", \$1, "Mapped:", \$3, "Unmapped:", \$4 > "/dev/stderr"
+            bad=1
+        }
+
+        END {
+            for (c in primary) {
+                if (!(c in seen) || !(c in len)) {
+                    print "ERROR: Missing primary chromosome:", c > "/dev/stderr"
+                    bad=1
+                }
+            }
+            print "Additional empty contigs:", empty_contigs+0
+            if (bad) exit 1
+            print "BAM/reference compatibility check passed"
+        }
+    ' genome/genome.fa.fai bam.idxstats.tsv
 
     mkdir -p canvas_output
     /bin/bash "\$CANVAS" Somatic-WGS \\
