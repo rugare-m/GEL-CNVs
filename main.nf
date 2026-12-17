@@ -1,5 +1,6 @@
 nextflow.enable.dsl = 2
 
+include { FILTER_BAM_FOR_CANVAS } from './modules/filter_bam.nf'
 include { GENERATE_KMER } from './modules/generate_kmer.nf'
 include { PREPARE_CANVAS_INPUTS; CANVAS } from './modules/canvas.nf'
 
@@ -24,6 +25,44 @@ workflow {
     filter_bed     = file(params.filter_bed, checkIfExists: true)
     ballele_vcf    = file(params.ballele_vcf, checkIfExists: true)
 
+    // One explicit template for a homogeneous cohort, or a TSV mapping
+    // sample IDs (= BAM basenames) to their expected XX/XY karyotype.
+    def shared_ploidy = null
+    def ploidy_by_sample = [:]
+    def ploidy_templates = [:]
+    if (params.ploidy_vcf) {
+        if (params.ploidy_samplesheet || params.ploidy_xx || params.ploidy_xy) {
+            error 'Use --ploidy_vcf alone, or use --ploidy_samplesheet with --ploidy_xx and --ploidy_xy'
+        }
+        shared_ploidy = file(params.ploidy_vcf, checkIfExists: true)
+    } else {
+        if (!params.ploidy_samplesheet || !params.ploidy_xx || !params.ploidy_xy) {
+            error 'Supply --ploidy_vcf or all of --ploidy_samplesheet, --ploidy_xx, --ploidy_xy'
+        }
+        ploidy_templates = [
+            XX: file(params.ploidy_xx, checkIfExists: true),
+            XY: file(params.ploidy_xy, checkIfExists: true)
+        ]
+        def lines = file(params.ploidy_samplesheet, checkIfExists: true).text.readLines()
+        if (!lines || lines[0] != 'sample_id\tkaryotype') {
+            error 'Ploidy samplesheet must be a TSV with header: sample_id<TAB>karyotype'
+        }
+        lines.drop(1).each { line ->
+            if (line.trim()) {
+                def fields = line.split('\t', -1)
+                if (fields.size() != 2) error "Invalid ploidy samplesheet row: ${line}"
+                def id = fields[0].trim()
+                def karyotype = fields[1].trim().toUpperCase()
+                if (!(id ==~ /[A-Za-z0-9][A-Za-z0-9_.-]*/) || !(karyotype in ['XX', 'XY'])) {
+                    error "Invalid sample ID or karyotype in ploidy samplesheet: ${line}"
+                }
+                if (ploidy_by_sample.containsKey(id)) error "Duplicate ploidy samplesheet ID: ${id}"
+                ploidy_by_sample[id] = ploidy_templates[karyotype]
+            }
+        }
+        if (!ploidy_by_sample) error 'Ploidy samplesheet has no samples'
+    }
+
     // Shared inputs are value channels, not queues.
     reference_ch      = Channel.value(reference)
     reference_fai_ch  = Channel.value(reference_fai)
@@ -42,10 +81,30 @@ workflow {
         if (!(sample_id ==~ /[A-Za-z0-9][A-Za-z0-9_.-]*/)) {
             error "Unsupported sample ID: ${sample_id}"
         }
+        if (!shared_ploidy && !ploidy_by_sample.containsKey(sample_id)) {
+            error "No ploidy supplied for sample: ${sample_id}"
+        }
         def bai = bam.resolveSibling("${bam.name}.bai")
         if (!bai.exists()) bai = bam.resolveSibling("${sample_id}.bai")
         if (!bai.exists()) error "Missing BAM index: ${bam}"
         tuple(sample_id, bam, bai)
+    }
+
+    // Filter real BAMs before Canvas; keep the original BAMs unchanged.
+    def filter_bams = params.filter_bams.toString()
+    if (!(filter_bams in ['true', 'false'])) error 'filter_bams must be true or false'
+    if (filter_bams == 'true') {
+        FILTER_BAM_FOR_CANVAS(bam_ch, reference_fai_ch, reference_dict_ch)
+        canvas_bam_ch = FILTER_BAM_FOR_CANVAS.out.bams
+    } else {
+        log.info 'BAM filtering disabled; using the original BAMs.'
+        canvas_bam_ch = bam_ch
+    }
+
+    // Attach the selected VCF *after* optional per-BAM filtering. Keep all
+    // sample-specific inputs in one tuple (never zip independent queues).
+    canvas_inputs_ch = canvas_bam_ch.map { sample_id, bam, bai ->
+        tuple(sample_id, bam, bai, shared_ploidy ?: ploidy_by_sample[sample_id])
     }
 
     // Persistent cache in addition to Nextflow -resume.
@@ -102,7 +161,7 @@ workflow {
     }
 
     CANVAS(
-        bam_ch, kmer_ch, reference_ch, reference_fai_ch,
+        canvas_inputs_ch, kmer_ch, reference_ch, reference_fai_ch,
         reference_dict_ch, genome_size_ch, filter_bed_ch,
         PREPARE_CANVAS_INPUTS.out.vcf, PREPARE_CANVAS_INPUTS.out.flag
     )

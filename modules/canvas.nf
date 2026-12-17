@@ -116,7 +116,8 @@ process CANVAS {
         saveAs: { name -> name.startsWith('canvas_output/') ? name.substring(14) : name }
 
     input:
-    tuple val(sample_id), path(bam, stageAs: 'sample.bam'), path(bai, stageAs: 'sample.bam.bai')
+    tuple val(sample_id), path(bam, stageAs: 'sample.bam'), path(bai, stageAs: 'sample.bam.bai'),
+        path(ploidy_vcf, stageAs: 'ploidy.template.vcf')
     path(kmer, stageAs: 'kmer.fa')
     path(reference_fasta, stageAs: 'genome/genome.fa')
     path(reference_fai, stageAs: 'genome/genome.fa.fai')
@@ -129,6 +130,7 @@ process CANVAS {
     output:
     tuple val(sample_id), path('canvas_output/*'), emit: results
     tuple val(sample_id), path('canvas.log'), emit: log
+    tuple val(sample_id), path('sample.ploidy.vcf'), emit: ploidy
 
     script:
     """
@@ -141,7 +143,7 @@ process CANVAS {
         *) echo 'ERROR: Unsupported B-allele flag' >&2; exit 1 ;;
     esac
 
-    for f in sample.bam sample.bam.bai kmer.fa genome/genome.fa genome/genome.fa.fai genome/genome.dict genome/GenomeSize.xml filter.bed population.vcf; do
+    for f in sample.bam sample.bam.bai kmer.fa genome/genome.fa genome/genome.fa.fai genome/genome.dict genome/GenomeSize.xml filter.bed population.vcf ploidy.template.vcf; do
         test -s "\$f"
     done
 
@@ -220,6 +222,57 @@ process CANVAS {
         }
     ' genome/genome.fa.fai bam.idxstats.tsv
 
+    # The documented GRCh38 Canvas ploidy templates use POS=0 for
+    # intervals beginning at the chromosome start. Do not run them through
+    # bcftools norm, which expects standard VCF coordinates.
+    # Validate both chromosome lengths, one sample, CN and END, and set the
+    # sample column to the same ID passed to Canvas with -n.
+    awk -v sample='${sample_id}' '
+        BEGIN {FS=OFS="\\t"}
+        NR==FNR {len[\$1]=\$2; next}
+        /^##/ {print; next}
+        /^#CHROM\\t/ {
+            if (NF!=10 || \$9!="FORMAT" || header++) {
+                print "ERROR: Expected one sample in ploidy VCF" > "/dev/stderr"
+                bad=1
+            }
+            \$10=sample
+            print
+            next
+        }
+        /^#/ || NF==0 {next}
+        {
+            stop=-1
+            ninfo=split(\$8, info, ";")
+            for(i=1;i<=ninfo;i++) {
+                if(info[i]~/^END=[0-9]+\$/) stop=substr(info[i],5)+0
+            }
+            if (!header || NF!=10 || !(\$1 in len) ||
+                \$1 !~ /^chr[XY]\$/ || \$2 !~ /^[0-9]+\$/ ||
+                stop<=\$2 || stop>len[\$1] || \$9!="CN" ||
+                \$10 !~ /^[012]\$/ || \$7!="PASS") {
+                print "ERROR: Invalid reference ploidy record:", \$0 > "/dev/stderr"
+                bad=1
+                next
+            }
+            if ((\$1 in last_end) && \$2<last_end[\$1]) {
+                print "ERROR: Unsorted/overlapping ploidy intervals:", \$0 > "/dev/stderr"
+                bad=1
+            }
+            last_end[\$1]=stop
+            print
+            records++
+        }
+        END {
+            if (len["chrX"]!=156040895 || len["chrY"]!=57227415) {
+                print "ERROR: Ploidy templates require GRCh38 chrX/chrY lengths" > "/dev/stderr"
+                bad=1
+            }
+            if (bad || header!=1 || !records) exit 1
+        }
+    ' genome/genome.fa.fai ploidy.template.vcf > sample.ploidy.vcf
+    test -s sample.ploidy.vcf
+
     mkdir -p canvas_output
     /bin/bash "\$CANVAS" Somatic-WGS \\
         -b "\$PWD/sample.bam" \\
@@ -227,6 +280,7 @@ process CANVAS {
         -r "\$PWD/kmer.fa" \\
         -g "\$PWD/genome" \\
         -f "\$PWD/filter.bed" \\
+        --ploidy-vcf="\$PWD/sample.ploidy.vcf" \\
         "\$BAF_FLAG=\$PWD/population.vcf" \\
         -o "\$PWD/canvas_output" \\
         2>&1 | tee canvas.log
